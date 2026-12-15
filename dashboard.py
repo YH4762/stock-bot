@@ -38,7 +38,7 @@ def parse_numeric_series(series):
         series.astype(str)
         .str.strip()
         .str.replace(",", "", regex=False)
-        .str.replace(r"^\((.*)\)$", r"-\1", regex=True)  # (1,000) -> -1000 음수 처리
+        .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
         .replace({"-": np.nan, "": np.nan, "None": np.nan, "nan": np.nan})
     )
     return pd.to_numeric(s, errors="coerce").fillna(0.0)
@@ -57,7 +57,7 @@ def fetch_raw_csv(cache_buster: int = 0):
     except Exception:
         return pd.DataFrame()
 
-    df.columns = [c.strip() for c in df.columns]
+    df.columns = [c.strip().lstrip("\ufeff") for c in df.columns]
 
     rename_map = {
         "기업명": "corp_name",
@@ -75,11 +75,13 @@ def fetch_raw_csv(cache_buster: int = 0):
         "분기순이익": "net_income",
         "반기순이익": "net_income",
         "연결당기순이익": "net_income",
+        "수주잔고": "backlog",
+        "수주잔고_증감": "backlog_diff",
     }
     df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
 
-    # 숫자 전처리 (원 단위 -> 백만원 단위 변환)
-    target_cols = ["revenue", "profit", "net_income", "cash_flow"]
+    # 원 단위 -> 백만원 단위 변환
+    target_cols = ["revenue", "profit", "net_income", "cash_flow", "backlog", "backlog_diff"]
     for col in target_cols:
         if col in df.columns:
             df[col] = parse_numeric_series(df[col]) / 1_000_000
@@ -91,7 +93,6 @@ def fetch_raw_csv(cache_buster: int = 0):
     if "quarter" in df.columns:
         df["quarter"] = df["quarter"].apply(normalize_quarter)
 
-    # 동일 기업·연도·분기 중복 행 제거 (최신 행 유지)
     if {"corp_name", "year", "quarter"}.issubset(df.columns):
         df = df.drop_duplicates(subset=["corp_name", "year", "quarter"], keep="last")
         df = df.sort_values(["corp_name", "year", "quarter"]).reset_index(drop=True)
@@ -108,7 +109,7 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
 
     df = raw_df.copy()
 
-    # [Step 1] 4Q 누적 -> 단독 분기 보정을 먼저 수행
+    # 4Q 누적 -> 단독 분기 보정 (수주잔고는 시점 잔액이므로 제외)
     if use_iso_4q:
         q123 = df[df["quarter"].isin(["1Q", "2Q", "3Q"])]
         agg_cols = [c for c in ["revenue", "profit", "net_income", "cash_flow"] if c in df.columns]
@@ -126,11 +127,10 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
     df = df.sort_values(["corp_name", "year", "quarter"]).reset_index(drop=True)
     df["period"] = df["year"].astype(str) + "-" + df["quarter"]
 
-    # [Step 2] 영업이익률(OPM)
     if "revenue" in df.columns and "profit" in df.columns:
         df["opm"] = np.where(df["revenue"] != 0, (df["profit"] / df["revenue"]) * 100, 0.0)
 
-    # [Step 3] 직전 분기 매칭 기반 정확한 QoQ 계산
+    # 직전 분기 매칭 기반 정확한 QoQ 계산
     prev_q_map = {"2Q": ("1Q", 0), "3Q": ("2Q", 0), "4Q": ("3Q", 0), "1Q": ("4Q", -1)}
     df["target_prev_q"] = df["quarter"].map(lambda q: prev_q_map.get(q, (None, 0))[0])
     df["target_prev_y"] = df["year"] + df["quarter"].map(lambda q: prev_q_map.get(q, (None, 0))[1])
@@ -156,7 +156,7 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
         0.0,
     )
 
-    # [Step 4] 전년 동기(YoY) 계산
+    # 전년 동기(YoY) 계산
     df["prev_year"] = df["year"] - 1
     yoy_ref = df[["corp_name", "year", "quarter", "revenue", "profit"]].rename(
         columns={"year": "prev_year", "revenue": "rev_prev_y", "profit": "prof_prev_y"}
@@ -275,12 +275,17 @@ def apply_comma_style(dataframe, cols_to_format):
 with tab1:
     st.subheader("🏆 상세 실적 리스트 (단위: 백만원)")
     if not filtered_df.empty:
-        cols = ["corp_name", "year", "quarter", "revenue", "rev_qoq", "rev_yoy", "profit", "prof_qoq", "prof_yoy", "opm", "net_income"]
+        cols = [
+            "corp_name", "year", "quarter",
+            "revenue", "rev_qoq", "rev_yoy",
+            "profit", "prof_qoq", "prof_yoy", "opm",
+            "net_income", "cash_flow", "backlog", "backlog_diff"
+        ]
         table_df = filtered_df[[c for c in cols if c in filtered_df.columns]].sort_values(["revenue"], ascending=False)
 
         styled_df = apply_comma_style(
             table_df,
-            ["revenue", "profit", "net_income", "rev_qoq", "rev_yoy", "prof_qoq", "prof_yoy", "opm"],
+            ["revenue", "profit", "net_income", "cash_flow", "backlog", "backlog_diff", "rev_qoq", "rev_yoy", "prof_qoq", "prof_yoy", "opm"],
         )
         st.dataframe(
             styled_df,
@@ -296,6 +301,9 @@ with tab1:
                 "prof_yoy": "이익YoY",
                 "opm": "이익률",
                 "net_income": "순이익 (백만원)",
+                "cash_flow": "영업현금흐름 (백만원)",
+                "backlog": "수주잔고 (백만원)",
+                "backlog_diff": "수주잔고 증감 (백만원)",
             },
             use_container_width=True,
             height=600,
