@@ -16,6 +16,7 @@ print(f"🚀 시스템 가동 시작... ({now_kst.strftime('%Y-%m-%d %H:%M:%S')}
 DART_API_KEY = os.environ.get("DART_API_KEY")
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL")
 MUTE_SLACK = os.environ.get("MUTE_SLACK", "false").strip().lower() == "true"
+FORCE_OVERWRITE = os.environ.get("FORCE_OVERWRITE", "false").strip().lower() == "true"
 
 FILE_NAME = "financial_db.csv"
 CSV_COLUMNS = [
@@ -82,8 +83,16 @@ def get_period_from_name(report_nm):
         return "4Q"
     return None
 
-def extract_account_amount(fs_df, candidate_names, sj_div_filter=None):
-    """연결(CFS) 우선, 없으면 별도(OFS)에서 후보 계정과목 금액 추출"""
+def has_3m_standalone_row(fs_df):
+    """2Q/3Q 데이터프레임에 3개월 단독 행이 포함되어 있는지 확인"""
+    if fs_df is None or fs_df.empty or "thstrm_nm" not in fs_df.columns:
+        return False
+    t_nm = fs_df["thstrm_nm"].astype(str)
+    mask = t_nm.str.contains("3개월|분기", na=False) & ~t_nm.str.contains("누적|반기", na=False)
+    return bool(mask.any())
+
+def extract_account_amount(fs_df, candidate_names, sj_div_filter=None, prefer_3m=False):
+    """연결(CFS) 우선, 2Q/3Q는 3개월 단독 행 우선으로 계정과목 금액 추출"""
     if fs_df is None or fs_df.empty:
         return 0.0, 0.0
 
@@ -97,6 +106,11 @@ def extract_account_amount(fs_df, candidate_names, sj_div_filter=None):
     sub["clean_nm"] = sub["account_nm"].astype(str).str.replace(r"\s+", "", regex=True)
     clean_candidates = [c.replace(" ", "") for c in candidate_names]
 
+    if prefer_3m and "thstrm_nm" in sub.columns:
+        t_nm = sub["thstrm_nm"].astype(str)
+        sub["is_3m"] = t_nm.str.contains("3개월|분기", na=False) & ~t_nm.str.contains("누적|반기", na=False)
+        sub = sub.sort_values(by="is_3m", ascending=False)
+
     for fs_div in ["CFS", "OFS"]:
         div_df = sub[sub["fs_div"] == fs_div] if "fs_div" in sub.columns else sub
         if div_df.empty:
@@ -106,8 +120,9 @@ def extract_account_amount(fs_df, candidate_names, sj_div_filter=None):
         for cand in clean_candidates:
             matched = div_df[div_df["clean_nm"] == cand]
             if not matched.empty:
-                cur = str_to_float(matched["thstrm_amount"].values[0])
-                prev = str_to_float(matched["frmtrm_amount"].values[0]) if "frmtrm_amount" in matched.columns else 0.0
+                row = matched.iloc[0]
+                cur = str_to_float(row.get("thstrm_amount", 0))
+                prev = str_to_float(row.get("frmtrm_amount", 0))
                 if cur != 0.0 or prev != 0.0:
                     return cur, prev
 
@@ -115,8 +130,9 @@ def extract_account_amount(fs_df, candidate_names, sj_div_filter=None):
         for cand in clean_candidates:
             matched = div_df[div_df["clean_nm"].str.contains(re.escape(cand), na=False)]
             if not matched.empty:
-                cur = str_to_float(matched["thstrm_amount"].values[0])
-                prev = str_to_float(matched["frmtrm_amount"].values[0]) if "frmtrm_amount" in matched.columns else 0.0
+                row = matched.iloc[0]
+                cur = str_to_float(row.get("thstrm_amount", 0))
+                prev = str_to_float(row.get("frmtrm_amount", 0))
                 if cur != 0.0 or prev != 0.0:
                     return cur, prev
 
@@ -130,7 +146,7 @@ input_end = os.environ.get("END_DATE", "").strip()
 
 end_str = input_end if input_end else now_kst.strftime("%Y%m%d")
 start_str = input_start if input_start else (now_kst - timedelta(days=7)).strftime("%Y%m%d")
-print(f"📅 검색 기간: {start_str} ~ {end_str} (슬랙 음소거: {MUTE_SLACK})")
+print(f"📅 검색 기간: {start_str} ~ {end_str} | 강제 덮어쓰기: {FORCE_OVERWRITE} | 슬랙 음소거: {MUTE_SLACK}")
 
 try:
     report_list = dart.list(start=start_str, end=end_str, kind="A")
@@ -206,31 +222,43 @@ for _, row in target_reports.iterrows():
     is_amendment = "기재정정" in report_nm
     key = (corp_code, year, quarter)
 
-    if key in existing_keys and not is_amendment:
+    # FORCE_OVERWRITE가 꺼져 있을 때만 기존 데이터 스킵 (기재정정은 항상 반영)
+    if key in existing_keys and not is_amendment and not FORCE_OVERWRITE:
         skip_count += 1
         continue
 
     reprt_code = REPRT_CODE_MAP[quarter]
+    prefer_3m = quarter in ("2Q", "3Q")
 
     try:
         fs = dart.finstate(corp_code, year, reprt_code=reprt_code)
 
-        if fs is None or fs.empty:
-            fs = dart.finstate_all(corp_code, year, reprt_code=reprt_code, fs_div="CFS")
-            if fs is None or fs.empty:
-                fs = dart.finstate_all(corp_code, year, reprt_code=reprt_code, fs_div="OFS")
+        # 주요계정이 비어 있거나, 2Q/3Q인데 3개월 단독 행이 없으면(금융주 등) 전체재무제표 조회
+        if fs is None or fs.empty or (prefer_3m and not has_3m_standalone_row(fs)):
+            fs_all = dart.finstate_all(corp_code, year, reprt_code=reprt_code, fs_div="CFS")
+            if fs_all is None or fs_all.empty:
+                fs_all = dart.finstate_all(corp_code, year, reprt_code=reprt_code, fs_div="OFS")
+            if fs_all is not None and not fs_all.empty:
+                fs = fs_all
 
         if fs is None or fs.empty:
             continue
 
-        rev, rev_prev = extract_account_amount(fs, ["매출액", "영업수익", "수익(매출액)"], ["IS", "CIS"])
-        prof, prof_prev = extract_account_amount(fs, ["영업이익", "영업이익(손실)"], ["IS", "CIS"])
+        rev, rev_prev = extract_account_amount(
+            fs, ["매출액", "영업수익", "수익(매출액)"], ["IS", "CIS"], prefer_3m=prefer_3m
+        )
+        prof, prof_prev = extract_account_amount(
+            fs, ["영업이익", "영업이익(손실)"], ["IS", "CIS"], prefer_3m=prefer_3m
+        )
         net, net_prev = extract_account_amount(
             fs,
             ["당기순이익", "분기순이익", "반기순이익", "당기순이익(손실)", "분기순이익(손실)", "반기순이익(손실)", "지배기업소유주지분순이익"],
             ["IS", "CIS"],
+            prefer_3m=prefer_3m,
         )
-        cf, _ = extract_account_amount(fs, ["영업활동현금흐름", "영업활동으로인한현금흐름"], ["CF"])
+        cf, _ = extract_account_amount(
+            fs, ["영업활동현금흐름", "영업활동으로인한현금흐름"], ["CF"], prefer_3m=False
+        )
 
         if rev == 0.0 and prof == 0.0 and net == 0.0:
             continue
@@ -258,7 +286,7 @@ for _, row in target_reports.iterrows():
             f"- 순이익: {int(round(net)):,}원 {format_diff(net - net_prev)}",
         ]
         send_slack("\n".join(msg_lines))
-        print(f"   💾 {corp_name} ({year} {quarter}) 수집 완료")
+        print(f"   💾 {corp_name} ({year} {quarter}) 저장 완료")
         success_count += 1
         time.sleep(0.15)
 
@@ -281,4 +309,4 @@ if new_rows:
     df_combined.to_csv(FILE_NAME, index=False, encoding="utf-8-sig")
     print(f"✅ {FILE_NAME} 업데이트 완료 (총 {len(df_combined):,}행)")
 
-print(f"🏁 작업 완료! (신규/정정 저장: {success_count}, 기존 스킵: {skip_count}, 에러: {error_count})")
+print(f"🏁 작업 완료! (신규/덮어쓰기 저장: {success_count}, 기존 스킵: {skip_count}, 에러: {error_count})")
