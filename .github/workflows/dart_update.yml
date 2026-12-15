@@ -9,15 +9,23 @@ on:
       start_date:
         description: '수집 시작일 (YYYYMMDD, 비워두면 최근 7일 자동 설정)'
         required: false
+        type: string
         default: ''
       end_date:
         description: '수집 종료일 (YYYYMMDD, 비워두면 오늘 날짜)'
         required: false
+        type: string
         default: ''
-      mute_slack:
-        description: '과거 일괄 수집 시 슬랙 알림 끄기 (true / false)'
+      force_overwrite:
+        description: '기존 저장된 분기 데이터도 최신 3개월 단독 기준으로 강제 덮어쓰기'
         required: false
-        default: 'false'
+        type: boolean
+        default: false
+      mute_slack:
+        description: '과거 일괄 수집 시 슬랙 알림 끄기'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -49,6 +57,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           START_DATE: ${{ github.event.inputs.start_date }}
           END_DATE: ${{ github.event.inputs.end_date }}
+          FORCE_OVERWRITE: ${{ github.event.inputs.force_overwrite }}
           MUTE_SLACK: ${{ github.event.inputs.mute_slack }}
         run: python main.py
 
