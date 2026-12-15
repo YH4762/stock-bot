@@ -2,10 +2,23 @@ name: Daily IR Update
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '0 0 * * *'   # 매일 09:00 KST
+    - cron: '0 10 * * *'  # 매일 19:00 KST (장 마감 후 공시 당일 반영)
   workflow_dispatch:
+    inputs:
+      start_date:
+        description: '수집 시작일 (YYYYMMDD, 비워두면 최근 7일 자동 설정)'
+        required: false
+        default: ''
+      end_date:
+        description: '수집 종료일 (YYYYMMDD, 비워두면 오늘 날짜)'
+        required: false
+        default: ''
+      mute_slack:
+        description: '과거 일괄 수집 시 슬랙 알림 끄기 (true / false)'
+        required: false
+        default: 'false'
 
-# 권한 설정 추가 (Write 권한 명시)
 permissions:
   contents: write
 
@@ -18,7 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }} # 기본 토큰 사용 명시
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,22 +47,22 @@ jobs:
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          START_DATE: ${{ github.event.inputs.start_date }}
+          END_DATE: ${{ github.event.inputs.end_date }}
+          MUTE_SLACK: ${{ github.event.inputs.mute_slack }}
         run: python main.py
 
       - name: Commit and Push changes
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          
-          git add .
-          
-          # 변경사항이 있는지 확인
+
+          git add financial_db.csv
+
           if git diff --quiet && git diff --staged --quiet; then
             echo "No changes to commit"
           else
             git commit -m "Auto-update financial data [$(date +'%Y-%m-%d')]"
-            
-            # 128 에러 방지용 안전 푸시 로직
             git pull --rebase origin main
             git push origin main
           fi
