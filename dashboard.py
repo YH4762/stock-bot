@@ -52,9 +52,9 @@ def fetch_raw_csv(cache_buster: int = 0):
     url = f"{BASE_CSV_URL}?v={cache_buster}" if cache_buster else BASE_CSV_URL
     try:
         try:
-            df = pd.read_csv(url)
+            df = pd.read_csv(url, dtype={"corp_code": str})
         except UnicodeDecodeError:
-            df = pd.read_csv(url, encoding="cp949")
+            df = pd.read_csv(url, encoding="cp949", dtype={"corp_code": str})
     except Exception:
         return pd.DataFrame()
 
@@ -87,6 +87,8 @@ def fetch_raw_csv(cache_buster: int = 0):
         if col in df.columns:
             df[col] = parse_numeric_series(df[col]) / 1_000_000
 
+    if "corp_code" in df.columns:
+        df["corp_code"] = df["corp_code"].astype(str).str.strip().str.zfill(8)
     if "corp_name" in df.columns:
         df["corp_name"] = df["corp_name"].astype(str).str.strip()
     if "year" in df.columns:
@@ -94,14 +96,15 @@ def fetch_raw_csv(cache_buster: int = 0):
     if "quarter" in df.columns:
         df["quarter"] = df["quarter"].apply(normalize_quarter)
 
-    if {"corp_name", "year", "quarter"}.issubset(df.columns):
-        df = df.drop_duplicates(subset=["corp_name", "year", "quarter"], keep="last")
+    key_col = "corp_code" if "corp_code" in df.columns else "corp_name"
+    if {key_col, "year", "quarter"}.issubset(df.columns):
+        df = df.drop_duplicates(subset=[key_col, "year", "quarter"], keep="last")
         df = df.sort_values(["corp_name", "year", "quarter"]).reset_index(drop=True)
 
     return df
 
 # -----------------------------------------------------------------------------
-# 3. 데이터 가공 (4Q 보정 -> 지표/QoQ/YoY 계산)
+# 3. 데이터 가공 (4Q 손익·누적 현금흐름 단독 보정 -> 지표/QoQ/YoY 계산)
 # -----------------------------------------------------------------------------
 @st.cache_data(ttl=1800)
 def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFrame:
@@ -109,21 +112,35 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
         return raw_df
 
     df = raw_df.copy()
+    key_col = "corp_code" if "corp_code" in df.columns else "corp_name"
 
-    # 4Q 누적 -> 단독 분기 보정 (수주잔고는 시점 잔액이므로 제외)
     if use_iso_4q:
+        # 1) 손익 항목: 4Q(연간 누적) - (1Q + 2Q + 3Q)
         q123 = df[df["quarter"].isin(["1Q", "2Q", "3Q"])]
-        agg_cols = [c for c in ["revenue", "profit", "net_income", "cash_flow"] if c in df.columns]
-        pivot = (
-            q123.groupby(["corp_name", "year"], as_index=False)[agg_cols]
-            .sum()
-            .rename(columns={c: f"{c}_q123" for c in agg_cols})
-        )
-        df = pd.merge(df, pivot, on=["corp_name", "year"], how="left")
-        mask_4q = df["quarter"] == "4Q"
-        for c in agg_cols:
-            df.loc[mask_4q, c] = df.loc[mask_4q, c] - df.loc[mask_4q, f"{c}_q123"].fillna(0.0)
-            df.drop(columns=[f"{c}_q123"], inplace=True)
+        is_cols = [c for c in ["revenue", "profit", "net_income"] if c in df.columns]
+        if is_cols:
+            pivot = (
+                q123.groupby([key_col, "year"], as_index=False)[is_cols]
+                .sum()
+                .rename(columns={c: f"{c}_q123" for c in is_cols})
+            )
+            df = pd.merge(df, pivot, on=[key_col, "year"], how="left")
+            mask_4q = df["quarter"] == "4Q"
+            for c in is_cols:
+                df.loc[mask_4q, c] = df.loc[mask_4q, c] - df.loc[mask_4q, f"{c}_q123"].fillna(0.0)
+                df.drop(columns=[f"{c}_q123"], inplace=True)
+
+        # 2) 영업현금흐름: DART 누적 기준 -> 당기 누적 - 직전 분기 누적
+        if "cash_flow" in df.columns:
+            prev_cf_map = {"2Q": "1Q", "3Q": "2Q", "4Q": "3Q"}
+            df["cf_prev_q"] = df["quarter"].map(prev_cf_map)
+            cf_ref = df[[key_col, "year", "quarter", "cash_flow"]].rename(
+                columns={"quarter": "cf_prev_q", "cash_flow": "cf_prev_cum"}
+            )
+            df = pd.merge(df, cf_ref, on=[key_col, "year", "cf_prev_q"], how="left")
+            mask_cf = df["cf_prev_q"].notna() & df["cf_prev_cum"].notna()
+            df.loc[mask_cf, "cash_flow"] = df.loc[mask_cf, "cash_flow"] - df.loc[mask_cf, "cf_prev_cum"]
+            df.drop(columns=["cf_prev_q", "cf_prev_cum"], inplace=True)
 
     df = df.sort_values(["corp_name", "year", "quarter"]).reset_index(drop=True)
     df["period"] = df["year"].astype(str) + "-" + df["quarter"]
@@ -136,7 +153,7 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
     df["target_prev_q"] = df["quarter"].map(lambda q: prev_q_map.get(q, (None, 0))[0])
     df["target_prev_y"] = df["year"] + df["quarter"].map(lambda q: prev_q_map.get(q, (None, 0))[1])
 
-    qoq_ref = df[["corp_name", "year", "quarter", "revenue", "profit"]].rename(
+    qoq_ref = df[[key_col, "year", "quarter", "revenue", "profit"]].rename(
         columns={
             "year": "target_prev_y",
             "quarter": "target_prev_q",
@@ -144,7 +161,7 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
             "profit": "prof_prev_q",
         }
     )
-    df = pd.merge(df, qoq_ref, on=["corp_name", "target_prev_y", "target_prev_q"], how="left")
+    df = pd.merge(df, qoq_ref, on=[key_col, "target_prev_y", "target_prev_q"], how="left")
 
     df["rev_qoq"] = np.where(
         (df["rev_prev_q"].notna()) & (df["rev_prev_q"] != 0),
@@ -159,10 +176,10 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
 
     # 전년 동기(YoY) 계산
     df["prev_year"] = df["year"] - 1
-    yoy_ref = df[["corp_name", "year", "quarter", "revenue", "profit"]].rename(
+    yoy_ref = df[[key_col, "year", "quarter", "revenue", "profit"]].rename(
         columns={"year": "prev_year", "revenue": "rev_prev_y", "profit": "prof_prev_y"}
     )
-    df = pd.merge(df, yoy_ref, on=["corp_name", "prev_year", "quarter"], how="left")
+    df = pd.merge(df, yoy_ref, on=[key_col, "prev_year", "quarter"], how="left")
 
     df["rev_yoy"] = np.where(
         (df["rev_prev_y"].notna()) & (df["rev_prev_y"] != 0),
@@ -203,9 +220,9 @@ with st.sidebar:
 
         st.subheader("⚙️ 데이터 옵션")
         use_iso_4q = st.checkbox(
-            "4Q(누적) 개별 분기 변환",
-            value=False,
-            help="DB에 4Q가 연간 누적으로 저장된 경우에만 켜세요. 이미 3개월 단독 기준으로 저장 중이면 꺼두어야 이중 차감을 막을 수 있어요.",
+            "4Q 손익·누적 현금흐름 단독 분기 변환",
+            value=True,
+            help="financial_db.csv 기준: 손익 4Q는 연간 누적, 영업현금흐름 1~4Q는 누적값이므로 켜두면 모든 분기가 3개월 단독 기준으로 맞춰져요.",
         )
 
         st.divider()
@@ -222,7 +239,7 @@ with st.sidebar:
         st.caption("모든 금액 단위: 백만원 (Million KRW)")
     else:
         selected_corps, sel_year, sel_q = [], [], []
-        use_iso_4q = False
+        use_iso_4q = True
 
 if raw_csv.empty:
     st.error("데이터 로딩 실패: GitHub의 financial_db.csv 경로를 확인해 주세요.")
