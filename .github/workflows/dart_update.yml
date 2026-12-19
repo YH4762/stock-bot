@@ -68,10 +68,10 @@ jobs:
 
           git add financial_db.csv
 
-          if git diff --quiet && git diff --staged --quiet; then
+          if git diff --staged --quiet; then
             echo "No changes to commit"
           else
             git commit -m "Auto-update financial data [$(date +'%Y-%m-%d')]"
-            git pull --rebase origin main
+            git pull --rebase --autostash origin main
             git push origin main
           fi
