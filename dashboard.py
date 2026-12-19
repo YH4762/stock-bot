@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 # -----------------------------------------------------------------------------
 # 1. 페이지 설정
@@ -128,7 +129,7 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
     df["period"] = df["year"].astype(str) + "-" + df["quarter"]
 
     if "revenue" in df.columns and "profit" in df.columns:
-        df["opm"] = np.where(df["revenue"] != 0, (df["profit"] / df["revenue"]) * 100, 0.0)
+        df["opm"] = np.where(df["revenue"] != 0, (df["profit"] / df["revenue"]) * 100, np.nan)
 
     # 직전 분기 매칭 기반 정확한 QoQ 계산
     prev_q_map = {"2Q": ("1Q", 0), "3Q": ("2Q", 0), "4Q": ("3Q", 0), "1Q": ("4Q", -1)}
@@ -148,12 +149,12 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
     df["rev_qoq"] = np.where(
         (df["rev_prev_q"].notna()) & (df["rev_prev_q"] != 0),
         (df["revenue"] - df["rev_prev_q"]) / df["rev_prev_q"].abs() * 100,
-        0.0,
+        np.nan,
     )
     df["prof_qoq"] = np.where(
         (df["prof_prev_q"].notna()) & (df["prof_prev_q"] != 0),
         (df["profit"] - df["prof_prev_q"]) / df["prof_prev_q"].abs() * 100,
-        0.0,
+        np.nan,
     )
 
     # 전년 동기(YoY) 계산
@@ -166,17 +167,17 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
     df["rev_yoy"] = np.where(
         (df["rev_prev_y"].notna()) & (df["rev_prev_y"] != 0),
         (df["revenue"] - df["rev_prev_y"]) / df["rev_prev_y"].abs() * 100,
-        0.0,
+        np.nan,
     )
     df["prof_yoy"] = np.where(
         (df["prof_prev_y"].notna()) & (df["prof_prev_y"] != 0),
         (df["profit"] - df["prof_prev_y"]) / df["prof_prev_y"].abs() * 100,
-        0.0,
+        np.nan,
     )
 
     drop_tmp = ["target_prev_q", "target_prev_y", "rev_prev_q", "prof_prev_q", "prev_year", "rev_prev_y", "prof_prev_y"]
     df.drop(columns=[c for c in drop_tmp if c in df.columns], inplace=True)
-    df.replace([np.inf, -np.inf], 0.0, inplace=True)
+    df.replace([np.inf, -np.inf], np.nan, inplace=True)
     return df
 
 if "cache_buster" not in st.session_state:
@@ -201,7 +202,11 @@ with st.sidebar:
         st.info(f"📌 DB 최신 수록 분기: **{latest_period}**")
 
         st.subheader("⚙️ 데이터 옵션")
-        use_iso_4q = st.checkbox("4Q(누적) 개별 분기 변환", value=True)
+        use_iso_4q = st.checkbox(
+            "4Q(누적) 개별 분기 변환",
+            value=False,
+            help="DB에 4Q가 연간 누적으로 저장된 경우에만 켜세요. 이미 3개월 단독 기준으로 저장 중이면 꺼두어야 이중 차감을 막을 수 있어요.",
+        )
 
         st.divider()
 
@@ -217,7 +222,7 @@ with st.sidebar:
         st.caption("모든 금액 단위: 백만원 (Million KRW)")
     else:
         selected_corps, sel_year, sel_q = [], [], []
-        use_iso_4q = True
+        use_iso_4q = False
 
 if raw_csv.empty:
     st.error("데이터 로딩 실패: GitHub의 financial_db.csv 경로를 확인해 주세요.")
@@ -245,10 +250,14 @@ st.markdown(
 )
 
 if not filtered_df.empty:
+    total_rev = filtered_df["revenue"].sum()
+    total_prof = filtered_df["profit"].sum()
+    weighted_opm = (total_prof / total_rev * 100) if total_rev != 0 else np.nan
+
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("총 매출액", format_big_number(filtered_df["revenue"].sum()))
-    k2.metric("총 영업이익", format_big_number(filtered_df["profit"].sum()))
-    k3.metric("평균 이익률", f"{filtered_df['opm'].mean():.1f}%")
+    k1.metric("총 매출액", format_big_number(total_rev))
+    k2.metric("총 영업이익", format_big_number(total_prof))
+    k3.metric("가중 평균 이익률", f"{weighted_opm:.1f}%" if pd.notna(weighted_opm) else "-")
     k4.metric("분석 대상", f"{filtered_df['corp_name'].nunique()}개사")
 
 st.divider()
@@ -265,11 +274,13 @@ def apply_comma_style(dataframe, cols_to_format):
     format_dict = {}
     for col in cols_to_format:
         if col in dataframe.columns:
-            if any(k in col for k in ["qoq", "yoy", "opm"]):
+            if col == "opm":
+                format_dict[col] = "{:.1f}%"
+            elif any(k in col for k in ["qoq", "yoy"]):
                 format_dict[col] = "{:+.1f}%"
             else:
                 format_dict[col] = "{:,.0f}"
-    return dataframe.style.format(format_dict)
+    return dataframe.style.format(format_dict, na_rep="-")
 
 # --- Tab 1: 종합 현황 ---
 with tab1:
@@ -323,7 +334,10 @@ with tab2:
             c1, c2 = st.columns(2)
             with c1:
                 st.markdown("#### 🚀 매출 급상승 (QoQ)")
-                top_rev = growth_df.nlargest(20, "rev_qoq")[["corp_name", "year", "quarter", "revenue", "rev_qoq"]]
+                top_rev = (
+                    growth_df.dropna(subset=["rev_qoq"])
+                    .nlargest(20, "rev_qoq")[["corp_name", "year", "quarter", "revenue", "rev_qoq"]]
+                )
                 st.dataframe(
                     apply_comma_style(top_rev, ["revenue", "rev_qoq"]),
                     column_config={
@@ -338,7 +352,10 @@ with tab2:
                 )
             with c2:
                 st.markdown("#### 💰 이익 급상승 (QoQ)")
-                top_prof = growth_df.nlargest(20, "prof_qoq")[["corp_name", "year", "quarter", "profit", "prof_qoq"]]
+                top_prof = (
+                    growth_df.dropna(subset=["prof_qoq"])
+                    .nlargest(20, "prof_qoq")[["corp_name", "year", "quarter", "profit", "prof_qoq"]]
+                )
                 st.dataframe(
                     apply_comma_style(top_prof, ["profit", "prof_qoq"]),
                     column_config={
@@ -436,8 +453,8 @@ with tab4:
 with tab5:
     st.subheader("📈 전체 추세 (단위: 백만원)")
     if not filtered_df.empty:
-        d_sum = filtered_df.groupby("period")[["revenue", "profit"]].sum().reset_index()
-        fig = go.Figure()
+        d_sum = filtered_df.groupby("period")[["revenue", "profit"]].sum().reset_index().sort_values("period")
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
         fig.add_trace(
             go.Bar(
                 x=d_sum["period"],
@@ -446,7 +463,8 @@ with tab5:
                 text=d_sum["revenue"],
                 texttemplate="%{text:,.0f}",
                 textposition="auto",
-            )
+            ),
+            secondary_y=False,
         )
         fig.add_trace(
             go.Scatter(
@@ -458,9 +476,12 @@ with tab5:
                 text=d_sum["profit"],
                 texttemplate="%{text:,.0f}",
                 textposition="top center",
-            )
+            ),
+            secondary_y=True,
         )
-        fig.update_layout(yaxis_title="금액 (백만원)", xaxis_title="기간")
+        fig.update_xaxes(title_text="기간")
+        fig.update_yaxes(title_text="매출액 (백만원)", secondary_y=False)
+        fig.update_yaxes(title_text="영업이익 (백만원)", secondary_y=True)
         st.plotly_chart(fig, use_container_width=True)
 
 with st.sidebar:
