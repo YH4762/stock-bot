@@ -25,10 +25,10 @@ CSV_COLUMNS = [
 ]
 
 REPRT_CODE_MAP = {
-    "1Q": "11013",  # 1분기보고서
-    "2Q": "11012",  # 반기보고서
-    "3Q": "11014",  # 3분기보고서
-    "4Q": "11011",  # 사업보고서
+    "1Q": "11013",  # 1분기보고서 (단독)
+    "2Q": "11012",  # 반기보고서 (손익 3M 단독 우선, 현금흐름 누적)
+    "3Q": "11014",  # 3분기보고서 (손익 3M 단독 우선, 현금흐름 누적)
+    "4Q": "11011",  # 사업보고서 (손익·현금흐름 모두 연간 누적)
 }
 
 def send_slack(msg):
@@ -92,7 +92,7 @@ def has_3m_standalone_row(fs_df):
     return bool(mask.any())
 
 def extract_account_amount(fs_df, candidate_names, sj_div_filter=None, prefer_3m=False):
-    """연결(CFS) 우선, 2Q/3Q는 3개월 단독 행 우선으로 계정과목 금액 추출"""
+    """연결(CFS) 우선, 2Q/3Q 손익은 3개월 단독 행 우선으로 계정과목 금액 추출"""
     if fs_df is None or fs_df.empty:
         return 0.0, 0.0
 
@@ -188,16 +188,21 @@ if os.path.exists(FILE_NAME):
         if col not in df_existing.columns:
             df_existing[col] = 0.0
     df_existing = df_existing[CSV_COLUMNS]
+    df_existing["corp_code"] = df_existing["corp_code"].astype(str).str.strip().str.zfill(8)
+    df_existing["year"] = pd.to_numeric(df_existing["year"], errors="coerce").fillna(0).astype(int)
+    df_existing["quarter"] = df_existing["quarter"].astype(str).str.strip()
 else:
     df_existing = pd.DataFrame(columns=CSV_COLUMNS)
 
-existing_keys = set(
-    zip(
-        df_existing["corp_code"].astype(str).str.zfill(8),
-        df_existing["year"].astype(int),
-        df_existing["quarter"].astype(str).str.strip(),
+existing_keys = set()
+existing_backlog = {}
+for _, r in df_existing.iterrows():
+    k = (r["corp_code"], int(r["year"]), r["quarter"])
+    existing_keys.add(k)
+    existing_backlog[k] = (
+        str_to_float(r.get("수주잔고", 0.0)),
+        str_to_float(r.get("수주잔고_증감", 0.0)),
     )
-)
 
 success_count = 0
 skip_count = 0
@@ -256,12 +261,16 @@ for _, row in target_reports.iterrows():
             ["IS", "CIS"],
             prefer_3m=prefer_3m,
         )
+        # 영업현금흐름은 DART 기준 누적값 그대로 저장 (대시보드에서 분기별 차감 처리)
         cf, _ = extract_account_amount(
             fs, ["영업활동현금흐름", "영업활동으로인한현금흐름"], ["CF"], prefer_3m=False
         )
 
         if rev == 0.0 and prof == 0.0 and net == 0.0:
             continue
+
+        # 기존 수주잔고 데이터 보존 (0.0 덮어쓰기 방지)
+        prev_backlog, prev_backlog_diff = existing_backlog.get(key, (0.0, 0.0))
 
         save_row = {
             "corp_code": corp_code,
@@ -272,8 +281,8 @@ for _, row in target_reports.iterrows():
             "영업이익": prof,
             "순이익": net,
             "영업현금흐름": cf,
-            "수주잔고": 0.0,
-            "수주잔고_증감": 0.0,
+            "수주잔고": prev_backlog,
+            "수주잔고_증감": prev_backlog_diff,
         }
         new_rows.append(save_row)
         existing_keys.add(key)
@@ -300,8 +309,8 @@ for _, row in target_reports.iterrows():
 if new_rows:
     df_new = pd.DataFrame(new_rows, columns=CSV_COLUMNS)
     df_combined = pd.concat([df_existing, df_new], ignore_index=True)
-    df_combined["corp_code"] = df_combined["corp_code"].astype(str).str.zfill(8)
-    df_combined["year"] = df_combined["year"].astype(int)
+    df_combined["corp_code"] = df_combined["corp_code"].astype(str).str.strip().str.zfill(8)
+    df_combined["year"] = pd.to_numeric(df_combined["year"], errors="coerce").fillna(0).astype(int)
     df_combined["quarter"] = df_combined["quarter"].astype(str).str.strip()
 
     df_combined = df_combined.drop_duplicates(subset=["corp_code", "year", "quarter"], keep="last")
