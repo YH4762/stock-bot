@@ -341,7 +341,13 @@ with tab1:
 # --- Tab 2: 급상승 Top 20 ---
 with tab2:
     st.subheader("🔥 선택된 기간 내 급상승 Top 20 (단위: 백만원)")
-    st.markdown("사이드바에서 선택한 **연도/분기** 데이터 중 매출 100억(10,000백만원) 이상 기업의 QoQ 성장률 순위입니다.")
+    metric_mode = st.radio("순위 기준", ["QoQ (직전 분기 대비)", "YoY (전년 동기 대비)"], horizontal=True)
+    is_qoq = "QoQ" in metric_mode
+    rev_col = "rev_qoq" if is_qoq else "rev_yoy"
+    prof_col = "prof_qoq" if is_qoq else "prof_yoy"
+    mode_label = "QoQ" if is_qoq else "YoY"
+
+    st.markdown(f"사이드바에서 선택한 **연도/분기** 데이터 중 매출 100억(10,000백만원) 이상 기업의 **{metric_mode}** 성장률 순위입니다.")
 
     if not filtered_df.empty:
         growth_df = filtered_df[filtered_df["revenue"] > 10000].copy()
@@ -350,41 +356,47 @@ with tab2:
         else:
             c1, c2 = st.columns(2)
             with c1:
-                st.markdown("#### 🚀 매출 급상승 (QoQ)")
+                st.markdown(f"#### 🚀 매출 급상승 ({mode_label})")
                 top_rev = (
-                    growth_df.dropna(subset=["rev_qoq"])
-                    .nlargest(20, "rev_qoq")[["corp_name", "year", "quarter", "revenue", "rev_qoq"]]
+                    growth_df.dropna(subset=[rev_col])
+                    .nlargest(20, rev_col)[["corp_name", "year", "quarter", "revenue", rev_col]]
                 )
-                st.dataframe(
-                    apply_comma_style(top_rev, ["revenue", "rev_qoq"]),
-                    column_config={
-                        "corp_name": "기업명",
-                        "year": "연도",
-                        "quarter": "분기",
-                        "revenue": "매출액 (백만원)",
-                        "rev_qoq": "성장률",
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                )
+                if top_rev.empty:
+                    st.info("비교 대상(직전 분기 또는 전년 동기) 데이터가 없어 순위를 계산할 수 없습니다.")
+                else:
+                    st.dataframe(
+                        apply_comma_style(top_rev, ["revenue", rev_col]),
+                        column_config={
+                            "corp_name": "기업명",
+                            "year": "연도",
+                            "quarter": "분기",
+                            "revenue": "매출액 (백만원)",
+                            rev_col: "성장률",
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                    )
             with c2:
-                st.markdown("#### 💰 이익 급상승 (QoQ)")
+                st.markdown(f"#### 💰 이익 급상승 ({mode_label})")
                 top_prof = (
-                    growth_df.dropna(subset=["prof_qoq"])
-                    .nlargest(20, "prof_qoq")[["corp_name", "year", "quarter", "profit", "prof_qoq"]]
+                    growth_df.dropna(subset=[prof_col])
+                    .nlargest(20, prof_col)[["corp_name", "year", "quarter", "profit", prof_col]]
                 )
-                st.dataframe(
-                    apply_comma_style(top_prof, ["profit", "prof_qoq"]),
-                    column_config={
-                        "corp_name": "기업명",
-                        "year": "연도",
-                        "quarter": "분기",
-                        "profit": "영업이익 (백만원)",
-                        "prof_qoq": "성장률",
-                    },
-                    hide_index=True,
-                    use_container_width=True,
-                )
+                if top_prof.empty:
+                    st.info("비교 대상(직전 분기 또는 전년 동기) 데이터가 없어 순위를 계산할 수 없습니다.")
+                else:
+                    st.dataframe(
+                        apply_comma_style(top_prof, ["profit", prof_col]),
+                        column_config={
+                            "corp_name": "기업명",
+                            "year": "연도",
+                            "quarter": "분기",
+                            "profit": "영업이익 (백만원)",
+                            prof_col: "성장률",
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                    )
 
 # --- Tab 3: 경쟁사 비교 ---
 with tab3:
