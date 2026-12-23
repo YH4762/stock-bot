@@ -63,15 +63,22 @@ jobs:
 
       - name: Commit and Push changes
         run: |
+          set -e
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          if [ ! -f "financial_db.csv" ]; then
+            echo "⚠️ financial_db.csv 파일이 없어 커밋을 건너뜁니다."
+            exit 0
+          fi
 
           git add financial_db.csv
 
           if git diff --staged --quiet; then
-            echo "No changes to commit"
+            echo "✅ 변경 사항 없음 (No changes to commit)"
           else
             git commit -m "Auto-update financial data [$(date +'%Y-%m-%d')]"
-            git pull --rebase --autostash origin main
+            git pull --rebase -X ours origin main || git rebase --abort
             git push origin main
+            echo "🚀 GitHub 푸시 완료!"
           fi
