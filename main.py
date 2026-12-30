@@ -82,6 +82,10 @@ def get_period_from_name(report_nm):
         return "3Q"
     elif "사업보고서" in report_nm:
         return "4Q"
+    # DART 표준 표기: "분기보고서 (2026.03)" -> 1Q, "분기보고서 (2026.09)" -> 3Q
+    m = re.search(r"\((\d{4})\.(\d{2})\)", report_nm)
+    if m and "분기보고서" in report_nm:
+        return {"03": "1Q", "06": "2Q", "09": "3Q", "12": "4Q"}.get(m.group(2))
     return None
 
 def has_3m_standalone_row(fs_df):
