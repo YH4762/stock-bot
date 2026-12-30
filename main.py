@@ -174,8 +174,16 @@ def save_to_csv(df_base, rows):
 # -----------------------------------------------------------
 # 3. 공시 검색 기간 설정
 # -----------------------------------------------------------
-input_start = os.environ.get("START_DATE", "").strip()
+input_start_raw = os.environ.get("START_DATE", "").strip()
 input_end = os.environ.get("END_DATE", "").strip()
+
+# 분할 백필용(선택): START_DATE를 "YYYYMMDD:offset:limit" 형식으로 주면 목록의 그 구간만 처리
+_start_parts = input_start_raw.split(":")
+input_start = _start_parts[0].strip()
+if len(_start_parts) > 1 and _start_parts[1].strip():
+    os.environ["REPORT_OFFSET"] = _start_parts[1].strip()
+if len(_start_parts) > 2 and _start_parts[2].strip():
+    os.environ["REPORT_LIMIT"] = _start_parts[2].strip()
 
 end_str = input_end if input_end else now_kst.strftime("%Y%m%d")
 start_str = input_start if input_start else (now_kst - timedelta(days=7)).strftime("%Y%m%d")
@@ -194,7 +202,18 @@ try:
     ].copy()
 
     if "rcept_dt" in target_reports.columns:
-        target_reports = target_reports.sort_values("rcept_dt")
+        sort_cols = ["rcept_dt"] + (["rcept_no"] if "rcept_no" in target_reports.columns else [])
+        target_reports = target_reports.sort_values(sort_cols).reset_index(drop=True)
+
+    # 분할 백필용(선택): REPORT_OFFSET 만큼 건너뛰고 REPORT_LIMIT 건만 처리 (기본값이면 전체)
+    report_offset = int(os.environ.get("REPORT_OFFSET", "0") or 0)
+    report_limit = int(os.environ.get("REPORT_LIMIT", "0") or 0)
+    if report_offset > 0:
+        target_reports = target_reports.iloc[report_offset:]
+    if report_limit > 0:
+        target_reports = target_reports.iloc[:report_limit]
+    if report_offset or report_limit:
+        print(f"✂️ 분할 처리: offset={report_offset}, limit={report_limit} → {len(target_reports)}건")
 
     count = len(target_reports)
     if count == 0:
