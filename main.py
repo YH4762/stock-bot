@@ -26,7 +26,8 @@ rate_limit_hit = False
 FILE_NAME = "financial_db.csv"
 CSV_COLUMNS = [
     "corp_code", "corp_name", "year", "quarter",
-    "매출액", "영업이익", "순이익", "영업현금흐름", "수주잔고", "수주잔고_증감"
+    "매출액", "영업이익", "순이익", "영업현금흐름", "수주잔고", "수주잔고_증감",
+    "rcept_no",  # 마지막으로 처리·저장한 공시 접수번호 (dedupe key: corp_code+year+quarter+rcept_no)
 ]
 
 REPRT_CODE_MAP = {
@@ -77,7 +78,7 @@ FOURQ_SUSPECT_LIMIT = 0.05     # 4Q > 1Q+2Q+3Q 비율 5% 초과 시 경고
 STATS_KEYS = [
     "saved", "skipped", "errors", "skipped_empty", "unmatched_all_zero",
     "4q_adjusted", "missing_prior_q", "4q_suspect", "cum_fallback",
-    "unit_blocked", "jump_warn", "neg_rev", "guard_keeps", "amendment_silent",
+    "unit_blocked", "jump_warn", "neg_rev", "guard_keeps", "amendment_silent", "rcept_dedupe_skipped",
 ]
 stats = {k: 0 for k in STATS_KEYS}
 warn_samples = []   # Slack 경고 요약에 넣을 표본 (최대 30개)
@@ -138,6 +139,21 @@ def is_blank(v):
 
 def is_zero_or_missing(v):
     return is_blank(v) or v == 0
+
+
+def norm_rcept(v):
+    """접수번호(rcept_no) 정규화: NaN → '', float 표기 '.0' 제거"""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = str(v).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
 
 
 def format_diff(val):
@@ -510,6 +526,10 @@ def save_to_csv(df_base, rows):
     df_combined["corp_code"] = df_combined["corp_code"].astype(str).str.strip().str.zfill(8)
     df_combined["year"] = pd.to_numeric(df_combined["year"], errors="coerce").fillna(0).astype(int)
     df_combined["quarter"] = df_combined["quarter"].astype(str).str.strip()
+    if "rcept_no" in df_combined.columns:
+        df_combined["rcept_no"] = df_combined["rcept_no"].fillna("").astype(str).str.strip()
+    else:
+        df_combined["rcept_no"] = ""
     # 기본키 고정: (corp_code, year, quarter) — 중복은 마지막(최신 수집) 행 우선
     df_combined = df_combined.drop_duplicates(subset=["corp_code", "year", "quarter"], keep="last")
     # 사명 통일: corp_code 별 가장 최신 분기 행의 사명을 모든 행에 적용
@@ -534,9 +554,9 @@ def run_verify_mode(spec):
     vbk = {}
     if os.path.exists(FILE_NAME):
         try:
-            dv = pd.read_csv(FILE_NAME, dtype={"corp_code": str})
+            dv = pd.read_csv(FILE_NAME, dtype={"corp_code": str, "rcept_no": str})
         except UnicodeDecodeError:
-            dv = pd.read_csv(FILE_NAME, encoding="cp949", dtype={"corp_code": str})
+            dv = pd.read_csv(FILE_NAME, encoding="cp949", dtype={"corp_code": str, "rcept_no": str})
         dv.columns = [c.strip().lstrip("\ufeff") for c in dv.columns]
         for _, r in dv.iterrows():
             vbk[(str(r["corp_code"]).strip().zfill(8), int(r["year"]), str(r["quarter"]).strip())] = {
@@ -638,13 +658,13 @@ except Exception as e:
 # -----------------------------------------------------------
 if os.path.exists(FILE_NAME):
     try:
-        df_existing = pd.read_csv(FILE_NAME, dtype={"corp_code": str})
+        df_existing = pd.read_csv(FILE_NAME, dtype={"corp_code": str, "rcept_no": str})
     except UnicodeDecodeError:
-        df_existing = pd.read_csv(FILE_NAME, encoding="cp949", dtype={"corp_code": str})
+        df_existing = pd.read_csv(FILE_NAME, encoding="cp949", dtype={"corp_code": str, "rcept_no": str})
     df_existing.columns = [c.strip().lstrip("\ufeff") for c in df_existing.columns]
     for col in CSV_COLUMNS:
         if col not in df_existing.columns:
-            df_existing[col] = 0.0
+            df_existing[col] = "" if col == "rcept_no" else 0.0
     df_existing = df_existing[CSV_COLUMNS]
     df_existing["corp_code"] = df_existing["corp_code"].astype(str).str.strip().str.zfill(8)
     df_existing["year"] = pd.to_numeric(df_existing["year"], errors="coerce").fillna(0).astype(int)
@@ -659,10 +679,12 @@ else:
 
 existing_keys = set()
 existing_backlog = {}
+existing_rcept = {}   # (corp_code, year, quarter) -> 마지막으로 처리한 공시 rcept_no
 _VALUES = {}   # (corp_code, year, quarter) -> {'rev','op','net','cf'}  (4Q 차감·검증에 사용)
 for _, r in df_existing.iterrows():
     k = (r["corp_code"], int(r["year"]), r["quarter"])
     existing_keys.add(k)
+    existing_rcept[k] = norm_rcept(r.get("rcept_no"))
     existing_backlog[k] = (
         str_to_float(r.get("수주잔고", 0.0)),
         str_to_float(r.get("수주잔고_증감", 0.0)),
@@ -711,10 +733,16 @@ for _, row in target_reports.iterrows():
 
     is_amendment = "기재정정" in report_nm
     key = (corp_code, year, quarter)
+    rcept_no = norm_rcept(row.get("rcept_no"))
+    # dedupe key: corp_code + year + quarter + rcept_no — 이미 처리한 동일 공시(정정 포함)는 다시 수집/알림하지 않는다
+    same_filing = bool(rcept_no) and existing_rcept.get(key, "") == rcept_no
 
-    if key in existing_keys and not is_amendment and not FORCE_OVERWRITE:
-        skip_count += 1
-        continue
+    if key in existing_keys and not FORCE_OVERWRITE:
+        if (not is_amendment) or same_filing:
+            if same_filing and is_amendment:
+                stats["rcept_dedupe_skipped"] += 1
+            skip_count += 1
+            continue
 
     # 최신 사명 유지: 이 보고서가 기존 최신 분기보다 오래된 분기면 기존 최신 사명을 그대로 쓴다
     stored = latest_name_map.get(corp_code)
@@ -755,19 +783,20 @@ for _, row in target_reports.iterrows():
         save_row = {
             "corp_code": corp_code, "corp_name": corp_name, "year": year, "quarter": quarter,
             "매출액": rev, "영업이익": prof, "순이익": net, "영업현금흐름": cf,
-            "수주잔고": prev_backlog, "수주잔고_증감": prev_backlog_diff,
+            "수주잔고": prev_backlog, "수주잔고_증감": prev_backlog_diff, "rcept_no": rcept_no,
         }
         new_rows.append(save_row)
 
         # 새 값 기준으로 후속 보고서(4Q 차감·급등 검증·누적 폴백)가 쓰도록 즉시 갱신
         _VALUES[key] = {"rev": rev, "op": prof, "net": net, "cf": cf}
         existing_keys.add(key)
+        existing_rcept[key] = rcept_no
         if not is_blank(rev) and rev == 0.0:
             saved_zero_rev += 1
 
-        # Slack: 신규 행은 알림, 기존 행(정정 포함)은 값이 실제로 바뀐 경우에만 알림
+        # Slack: 신규 행은 알림, 기존 행(정정 포함)은 ① 같은 rcept_no 재처리가 아니고 ② 값이 실제로 바뀐 경우에만 알림
         # (단위 폭증으로 적재 보류된 행은 알림 생략 — 요약 경고로만 보고)
-        changed = not quarantined
+        changed = (not quarantined) and (not same_filing)
         if old_vals is not None:
             def _same(a, b):
                 if is_blank(a) and is_blank(b):
@@ -775,7 +804,7 @@ for _, row in target_reports.iterrows():
                 if is_blank(a) or is_blank(b):
                     return False
                 return abs(a - b) < 1.0
-            changed = (not quarantined) and not all(_same(metrics[k], old_vals.get(k)) for k in ("rev", "op", "net", "cf"))
+            changed = changed and not all(_same(metrics[k], old_vals.get(k)) for k in ("rev", "op", "net", "cf"))
         if changed:
             tag = "[정정] " if is_amendment else ""
 
@@ -842,7 +871,7 @@ summary = [
     f"- 4Q 단독 차감 {stats['4q_adjusted']}건 / 선행분기 누락 보존 {stats['missing_prior_q']}건 / 4Q_CUMULATIVE_SUSPECT {stats['4q_suspect']}건"
     f" ({suspect_ratio:.1%})",
     f"- 2Q·3Q 누적 폴백 {stats['cum_fallback']}건 · 단위 폭증 차단 {stats['unit_blocked']}건 · 100배 급등 경고 {stats['jump_warn']}건 · 음수 매출 {stats['neg_rev']}건",
-    f"- Upsert 가드 유지 {stats['guard_keeps']}건 · 변경없음 알림 생략 {stats['amendment_silent']}건 · 전부 0 미매칭 {stats['unmatched_all_zero']}건",
+    f"- Upsert 가드 유지 {stats['guard_keeps']}건 · 변경없음 알림 생략 {stats['amendment_silent']}건 · 같은 rcept_no 중복 스킵 {stats['rcept_dedupe_skipped']}건 · 전부 0 미매칭 {stats['unmatched_all_zero']}건",
     f"- 단일 분기 매출액 0.0 비율 {zero_ratio:.1%} ({saved_zero_rev}/{total_new})",
 ]
 pipeline_warn = False
