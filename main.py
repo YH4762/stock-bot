@@ -172,9 +172,74 @@ def save_to_csv(df_base, rows):
     return df_combined
 
 # -----------------------------------------------------------
+# 2-1. 진단(VERIFY) 모드: DART 원문 계정을 그대로 찍어 확인한다
+#   START_DATE="VERIFY:00642541-2026-11012;00100601-2026-11012" 형식이면
+#   공시 수집 없이 해당 회사·연도·보고서의 재무제표 원문만 출력하고 종료한다.
+# -----------------------------------------------------------
+def run_verify_mode(spec):
+    print(f"🔬 VERIFY 모드: {spec}")
+    for item in [x.strip() for x in spec.split(";") if x.strip()]:
+        parts = item.split("-")
+        if len(parts) < 3:
+            print(f"  ⚠️ 형식 오류: {item}")
+            continue
+        corp_code, year, reprt_code = parts[0].strip().zfill(8), parts[1].strip(), parts[2].strip()
+        print(f"\n===== {corp_code} / {year} / {reprt_code} =====")
+        try:
+            fs_sum = fetch_dart_with_limit(dart.finstate, corp_code, year, reprt_code=reprt_code)
+            print("  [finstate summary rows]")
+            if fs_sum is not None and not fs_sum.empty:
+                print("   cols:", list(fs_sum.columns))
+                for _, r in fs_sum.iterrows():
+                    if str(r.get("sj_div")) in ("IS", "CIS", "CF"):
+                        print("   ", r.get("sj_div"), "|", r.get("account_id"), "|", r.get("account_nm"),
+                              "|", r.get("thstrm_nm"), "|", r.get("thstrm_amount"), "|", r.get("frmtrm_amount"))
+            else:
+                print("    (empty)")
+        except Exception as e:
+            print("   ⚠️ finstate 실패:", e)
+        for fs_div in ("CFS", "OFS"):
+            try:
+                fs = fetch_dart_with_limit(dart.finstate_all, corp_code, year, reprt_code=reprt_code, fs_div=fs_div)
+            except Exception as e:
+                print(f"  [finstate_all {fs_div}] ⚠️ 실패: {e}")
+                continue
+            print(f"  [finstate_all {fs_div}] rows={0 if fs is None else len(fs)}")
+            if fs is None or fs.empty:
+                continue
+            print("   cols:", list(fs.columns))
+            for _, r in fs.iterrows():
+                sj = str(r.get("sj_div"))
+                aid = str(r.get("account_id", ""))
+                anm = str(r.get("account_nm", ""))
+                if sj in ("IS", "CIS"):
+                    pass
+                elif sj == "CF" and ("영업활동" in anm or "CashFlowsFromUsedInOperating" in aid):
+                    pass
+                else:
+                    continue
+                print("   ", sj, "|", aid, "|", anm, "|", r.get("thstrm_nm"), "|", r.get("thstrm_amount"),
+                      "|", r.get("thstrm_add_amount"), "|", r.get("frmtrm_amount"), "|", r.get("ord"))
+        # 현재 파서(패치 전/후)가 뽑는 값
+        try:
+            fs_main = fetch_dart_with_limit(dart.finstate, corp_code, year, reprt_code=reprt_code)
+            if fs_main is None or fs_main.empty:
+                fs_main = fetch_dart_with_limit(dart.finstate_all, corp_code, year, reprt_code=reprt_code, fs_div="CFS")
+            rev, _ = extract_account_amount(fs_main, ["매출액", "영업수익", "수익(매출액)"], ["IS", "CIS"], prefer_3m=False)
+            print(f"  [현재 파서 기본값] 매출액={rev:,.0f}")
+        except Exception as e:
+            print("   ⚠️ 파서 확인 실패:", e)
+    print(f"\n🔬 VERIFY 완료 (API 호출 {api_call_count}회)")
+
+
+# -----------------------------------------------------------
 # 3. 공시 검색 기간 설정
 # -----------------------------------------------------------
 input_start_raw = os.environ.get("START_DATE", "").strip()
+if input_start_raw.upper().startswith("VERIFY:"):
+    run_verify_mode(input_start_raw.split(":", 1)[1])
+    exit(0)
+
 input_end = os.environ.get("END_DATE", "").strip()
 
 # 분할 백필용(선택): START_DATE를 "YYYYMMDD:offset:limit" 형식으로 주면 목록의 그 구간만 처리
