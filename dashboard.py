@@ -98,15 +98,16 @@ def fetch_raw_csv(cache_buster: int = 0):
 # 3. 데이터 가공 (누락 분기 왜곡 차단 -> 지표/QoQ/YoY/흑자전환 계산)
 # -----------------------------------------------------------------------------
 @st.cache_data(ttl=300)
-def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFrame:
+def process_financial_data(raw_df: pd.DataFrame, legacy_4q: bool = False) -> pd.DataFrame:
     if raw_df.empty:
         return raw_df
 
     df = raw_df.copy()
     key_col = "corp_code" if "corp_code" in df.columns else "corp_name"
 
-    if use_iso_4q:
-        # 1) 손익 항목: 1Q, 2Q, 3Q가 모두 존재할 때만 4Q 단독 보정 (누락 시 NaN 처리)
+    if legacy_4q:
+        # [구버전 DB(4Q에 연간 누적 저장) 전용] 1Q, 2Q, 3Q가 모두 존재할 때만 4Q = 연간 − 1~3Q
+        # 2027-01 수집기 패치부터는 4Q가 이미 단독 분기로 저장되므로 이 옵션은 끄는 것이 기본이다.
         q123 = df[df["quarter"].isin(["1Q", "2Q", "3Q"])]
         is_cols = [c for c in ["revenue", "profit", "net_income"] if c in df.columns]
         if is_cols:
@@ -127,21 +128,21 @@ def process_financial_data(raw_df: pd.DataFrame, use_iso_4q: bool) -> pd.DataFra
                 df.drop(columns=[f"{c}_q123"], inplace=True)
             df.drop(columns=["q123_cnt"], inplace=True)
 
-        # 2) 영업현금흐름: 직전 분기 누적값이 없으면 NaN 처리
-        if "cash_flow" in df.columns:
-            prev_cf_map = {"2Q": "1Q", "3Q": "2Q", "4Q": "3Q"}
-            df["cf_prev_q"] = df["quarter"].map(prev_cf_map)
-            cf_ref = df[[key_col, "year", "quarter", "cash_flow"]].rename(
-                columns={"quarter": "cf_prev_q", "cash_flow": "cf_prev_cum"}
-            )
-            df = pd.merge(df, cf_ref, on=[key_col, "year", "cf_prev_q"], how="left")
-            need_prev = df["cf_prev_q"].notna()
-            has_prev = df["cf_prev_cum"].notna()
-            df.loc[need_prev & has_prev, "cash_flow"] = (
-                df.loc[need_prev & has_prev, "cash_flow"] - df.loc[need_prev & has_prev, "cf_prev_cum"]
-            )
-            df.loc[need_prev & (~has_prev), "cash_flow"] = np.nan
-            df.drop(columns=["cf_prev_q", "cf_prev_cum"], inplace=True)
+    # 영업현금흐름: DB에는 연초부터의 누적(YTD) 금액이 저장되므로 항상 직전 분기 누적값을 빼서 단독 분기로 변환
+    if "cash_flow" in df.columns:
+        prev_cf_map = {"2Q": "1Q", "3Q": "2Q", "4Q": "3Q"}
+        df["cf_prev_q"] = df["quarter"].map(prev_cf_map)
+        cf_ref = df[[key_col, "year", "quarter", "cash_flow"]].rename(
+            columns={"quarter": "cf_prev_q", "cash_flow": "cf_prev_cum"}
+        )
+        df = pd.merge(df, cf_ref, on=[key_col, "year", "cf_prev_q"], how="left")
+        need_prev = df["cf_prev_q"].notna()
+        has_prev = df["cf_prev_cum"].notna()
+        df.loc[need_prev & has_prev, "cash_flow"] = (
+            df.loc[need_prev & has_prev, "cash_flow"] - df.loc[need_prev & has_prev, "cf_prev_cum"]
+        )
+        df.loc[need_prev & (~has_prev), "cash_flow"] = np.nan
+        df.drop(columns=["cf_prev_q", "cf_prev_cum"], inplace=True)
 
     df = df.sort_values(["corp_name", "year", "quarter"]).reset_index(drop=True)
     df["period"] = df["year"].astype(str) + "-" + df["quarter"]
@@ -217,10 +218,10 @@ with st.sidebar:
         st.info(f"📌 DB 최신 수록 분기: **{latest_period}**")
 
         st.subheader("⚙️ 데이터 옵션")
-        use_iso_4q = st.checkbox(
-            "4Q 손익·누적 현금흐름 단독 분기 변환",
-            value=True,
-            help="1~3Q가 모두 있을 때만 4Q 단독을 계산하고, 직전 분기 누적값이 없는 현금흐름은 결측(-) 처리합니다.",
+        legacy_4q = st.checkbox(
+            "구버전 DB 호환: 4Q를 연간 누적에서 차감",
+            value=False,
+            help="2027-01-01 수집기 패치 이후에는 4Q가 이미 단독 분기(연간−1~3Q)로 저장됩니다. 4Q에 연간 금액이 들어 있는 구버전 행(2024~2025년 재백필 전)을 볼 때만 켜세요. 영업현금흐름 누적→단독 분기 변환은 항상 적용됩니다.",
         )
 
         st.divider()
@@ -237,13 +238,13 @@ with st.sidebar:
         st.caption("모든 금액 단위: 백만원 | 캐시 자동 갱신: 5분")
     else:
         selected_corps, sel_year, sel_q = [], [], []
-        use_iso_4q = True
+        legacy_4q = False
 
 if raw_csv.empty:
     st.error("데이터 로딩 실패: GitHub의 financial_db.csv 경로를 확인해 주세요.")
     st.stop()
 
-df = process_financial_data(raw_csv, use_iso_4q)
+df = process_financial_data(raw_csv, legacy_4q)
 
 filtered_df = df.copy()
 if selected_corps:
