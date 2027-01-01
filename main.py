@@ -605,15 +605,22 @@ def other_runs_active():
     run_id = str(os.environ.get("GITHUB_RUN_ID", "") or "")
     repo = os.environ.get("GITHUB_REPOSITORY", "YH4762/stock-bot")
     url = f"https://api.github.com/repos/{repo}/actions/runs"
-    try:
-        r = requests.get(url, params={"per_page": 20}, timeout=15,
-                         headers={"Accept": "application/vnd.github+json"})
-        if r.status_code != 200:
-            print(f"⚠️ 실행 상태 확인 응답 {r.status_code} → 가드 없이 계속")
-            return []
-        runs = r.json().get("workflow_runs", [])
-    except Exception as e:
-        print(f"⚠️ 실행 상태 확인 실패({e}) → 가드 없이 계속")
+    runs = None
+    for _attempt in range(3):          # 비인증 공유 IP 레이트리밋(403/429)·일시 오류 대비 재시도
+        try:
+            r = requests.get(url, params={"per_page": 30}, timeout=15,
+                             headers={"Accept": "application/vnd.github+json"})
+        except Exception as e:
+            print(f"⚠️ 실행 상태 확인 실패({e}) → 재시도")
+            time.sleep(5)
+            continue
+        if r.status_code == 200:
+            runs = r.json().get("workflow_runs", [])
+            break
+        print(f"⚠️ 실행 상태 확인 응답 {r.status_code} → 재시도")
+        time.sleep(5)
+    if runs is None:
+        print("⚠️ 실행 상태 확인 3회 실패 → 가드 없이 계속")
         return []
     out = []
     for run in runs:
