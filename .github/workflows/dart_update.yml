@@ -27,6 +27,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: dart-update-main
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
