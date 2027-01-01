@@ -62,4 +62,4 @@ GitHub Actions를 통해 서버 없이 **100% 무료**로 구동되며, 불필�
 - **적재 전 검증 게이트**: `|값| ≥ 1e15`(1,000조) 행은 단위 오류로 차단(NaN) + Slack 경고, 직전 4분기 중앙값 대비 100배 급등·음수 매출은 경고 로그, 분기 매출 0.0 비율 10% 초과 시 파이프라인 경고. Upsert 가드(신규 0.0이 기존 >0 값을 덮어쓰지 않음).
 - **진단 모드**: `START_DATE="VERIFY:00642541-2026-11012;..."` 로 실행하면 수집 없이 해당 회사·연도·보고서를 새 파서로 분석한 값만 출력.
 - **병렬 조회**: `FORCE_OVERWRITE=true` 백필은 DART 조회를 4스레드 병렬로 받고(`PARALLEL_WORKERS`, 기본 4) 적용·검증·저장은 반드시 원래 순서대로 한다.
-- **동시 실행 가드**: 시작 시 GitHub Actions API로 다른 실행이 `in_progress/queued`인지 확인해 있으면 이번 실행을 건너뛴다(워크플로의 `git pull --rebase -X ours`가 동시 푸시 충돌에서 백필 결과를 덮어쓰는 사고 방지).
+- **동시 실행 가드**: 두 겹으로 막는다. ① 워크플로 `concurrency` 그룹(`dart-update-main`, `cancel-in-progress: false`) — 같은 워크플로는 한 번에 하나만 실행하고 겹치면 줄을 세운다. ② `main.py` 시작 시 GitHub Actions API로 다른 실행이 `in_progress/queued`인지 확인해 있으면 이번 실행을 건너뛴다. (워크플로의 `git pull --rebase -X ours`가 동시 푸시 충돌에서 백필 결과를 덮어쓰는 사고 방지)
