@@ -597,11 +597,44 @@ def run_verify_mode(spec):
 
 
 # -----------------------------------------------------------
+# 2-6. 동시 실행 가드: 다른 Actions 실행이 진행 중이면 이번 실행은 건너뛴다
+#   (워크플로의 git pull --rebase -X ours 가 동시 푸시 충들의 충돌을 origin 쪽으로 덮어써
+#    백필 결과가 조용히 사라지는 사고를 막는다. GitHub 공개 API만 사용, 인증 불필요)
+# -----------------------------------------------------------
+def other_runs_active():
+    run_id = str(os.environ.get("GITHUB_RUN_ID", "") or "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "YH4762/stock-bot")
+    url = f"https://api.github.com/repos/{repo}/actions/runs"
+    try:
+        r = requests.get(url, params={"per_page": 20}, timeout=15,
+                         headers={"Accept": "application/vnd.github+json"})
+        if r.status_code != 200:
+            print(f"⚠️ 실행 상태 확인 응답 {r.status_code} → 가드 없이 계속")
+            return []
+        runs = r.json().get("workflow_runs", [])
+    except Exception as e:
+        print(f"⚠️ 실행 상태 확인 실패({e}) → 가드 없이 계속")
+        return []
+    out = []
+    for run in runs:
+        if str(run.get("id")) == run_id:
+            continue
+        if run.get("status") in ("in_progress", "queued", "waiting", "requested", "pending"):
+            out.append(f"{run.get('id')}({run.get('event')}:{run.get('status')},{run.get('head_branch')})")
+    return out
+
+
+# -----------------------------------------------------------
 # 3. 공시 검색 기간 설정
 # -----------------------------------------------------------
 input_start_raw = os.environ.get("START_DATE", "").strip()
 if input_start_raw.upper().startswith("VERIFY:"):
     run_verify_mode(input_start_raw.split(":", 1)[1])
+    exit(0)
+
+_active_others = other_runs_active()
+if _active_others:
+    print("⏸️ 다른 Actions 실행이 진행 중이라 이번 실행은 건너뜁니다(동시 CSV 푸시 충돌 방지): " + ", ".join(_active_others))
     exit(0)
 
 input_end = os.environ.get("END_DATE", "").strip()
@@ -717,6 +750,8 @@ target_reports["_quarter"] = target_reports["report_nm"].map(get_period_from_nam
 target_reports["_year"] = target_reports["report_nm"].str.extract(r"\((\d{4})\.", expand=False)
 target_reports = target_reports[target_reports["_quarter"].notna()].copy()
 
+# 1) 처리 대상(job) 목록 구성 — 스킵 조건을 먼저 적용한다
+jobs = []
 for _, row in target_reports.iterrows():
     corp_name_raw = str(row["corp_name"]).strip()
     corp_code = str(row["corp_code"]).strip().zfill(8)
@@ -753,9 +788,58 @@ for _, row in target_reports.iterrows():
         latest_name_map[corp_code] = ((year, q_ord.get(quarter, 9)), corp_name_raw)
 
     old_vals = _VALUES.get(key) if key in existing_keys else None
+    jobs.append({
+        "corp_code": corp_code, "corp_name": corp_name, "year": year, "quarter": quarter,
+        "is_amendment": is_amendment, "key": key, "rcept_no": rcept_no,
+        "same_filing": same_filing, "old_vals": old_vals,
+    })
+
+print(f"🧾 처리 대상 {len(jobs)}건 (사전 스킵 {skip_count}건)")
+
+# 2) DART 조회 — 백필(FORCE_OVERWRITE)은 스레드 병렬로 받아 시간을 줄인다. 적용·검증·저장은 반드시 원래 순서대로!
+BACKFILL_WORKERS = max(1, int(os.environ.get("PARALLEL_WORKERS", "4") or 4))
+executor = None
+_futures = None
+if FORCE_OVERWRITE and BACKFILL_WORKERS > 1 and len(jobs) > 1:
+    from concurrent.futures import ThreadPoolExecutor
+    executor = ThreadPoolExecutor(max_workers=BACKFILL_WORKERS)
+    _futures = [executor.submit(analyze_report, j["corp_code"], j["corp_name"], j["year"], j["quarter"], _VALUES)
+                for j in jobs]
+    print(f"⚡ 병렬 조회 시작 (workers={BACKFILL_WORKERS}, 대상 {len(jobs)}건)")
+
+
+def _iter_results():
+    if _futures is not None:
+        for j, fut in zip(jobs, _futures):
+            try:
+                yield j, fut.result(), None
+            except Exception as e:
+                yield j, None, e
+    else:
+        for j in jobs:
+            try:
+                yield j, analyze_report(j["corp_code"], j["corp_name"], j["year"], j["quarter"], _VALUES), None
+            except Exception as e:
+                yield j, None, e
+
+
+# 3) 적용·검증·저장 (원래 순서대로)
+for job, analyzed, err in _iter_results():
+    corp_code, corp_name = job["corp_code"], job["corp_name"]
+    year, quarter, key = job["year"], job["quarter"], job["key"]
+    is_amendment, rcept_no, same_filing = job["is_amendment"], job["rcept_no"], job["same_filing"]
+    old_vals = job["old_vals"]
+
+    if err is not None:
+        print(f"   ⚠️ {corp_name} ({year} {quarter}) 에러: {err}")
+        error_count += 1
+        if rate_limit_hit:
+            print("🛑 API 호출 한도 도달로 수집을 안전하게 중단하고 지금까지의 데이터를 저장합니다.")
+            send_slack(f"⚠️ *DART API 한도 도달*: {api_call_count:,}회 호출 후 안전 중단 (금일 저장: {success_count}건)")
+            break
+        continue
 
     try:
-        analyzed = analyze_report(corp_code, corp_name, year, quarter, _VALUES)
         if analyzed is None:
             skip_count += 1
             continue
@@ -838,7 +922,8 @@ for _, row in target_reports.iterrows():
             new_rows = []
             print(f"   📌 중간 저장 완료 (현재 누적 {len(df_existing):,}행)")
 
-        time.sleep(0.1)
+        if _futures is None:
+            time.sleep(0.1)
 
     except Exception as e:
         print(f"   ⚠️ {corp_name} ({year} {quarter}) 에러: {e}")
@@ -847,6 +932,12 @@ for _, row in target_reports.iterrows():
             print("🛑 API 호출 한도 도달로 수집을 안전하게 중단하고 지금까지의 데이터를 저장합니다.")
             send_slack(f"⚠️ *DART API 한도 도달*: {api_call_count:,}회 호출 후 안전 중단 (금일 저장: {success_count}건)")
             break
+
+if executor is not None:
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
 
 stats["saved"] = success_count
 stats["skipped"] = skip_count
